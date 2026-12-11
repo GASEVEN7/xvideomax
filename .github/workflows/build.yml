@@ -12,7 +12,7 @@ jobs:
 
       - uses: Randomblock1/theos-action@v1
         with:
-          theos-dir: theos
+          theos-dir: ${{ github.workspace }}/theos
 
       - name: Build tweak (dylib)
         run: |
