@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Rewrite the CydiaSubstrate dependency of a Theos-built tweak so that it
-points at the ElleKit copy that ships inside the app bundle
-(Frameworks/libellekit.dylib). Works on thin and fat Mach-O files."""
+"""Rewrite the CydiaSubstrate dependency of a Theos-built tweak so it points at
+the CydiaSubstrate framework that ships inside the NeoFreeBird sideload app
+(Frameworks/CydiaSubstrate.framework/CydiaSubstrate, resolvable via @rpath).
+Works on thin and fat Mach-O files."""
 import struct
 import sys
 
 OLD = b"/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"
-NEW = b"@executable_path/Frameworks/libellekit.dylib"
+NEW = b"@rpath/CydiaSubstrate.framework/CydiaSubstrate"
 
 
 def fix_slice(buf, base):
@@ -24,7 +25,7 @@ def fix_slice(buf, base):
             nm_off = struct.unpack("<I", buf[off + 8:off + 12])[0]
             end = buf.find(b"\x00", off + nm_off)
             name = buf[off + nm_off:end]
-            if name == OLD:
+            if name in (OLD, NEW):
                 pad = sz - nm_off - len(NEW)
                 if pad < 1:
                     raise SystemExit("dylib name too long for load command")
