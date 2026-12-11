@@ -20,6 +20,10 @@ jobs:
           make clean || true
           make
 
+      - name: Point substrate dependency at bundled ElleKit
+        run: |
+          python3 tools/fix_deps.py XVideoMax/.theos/obj/debug/XVideoMax.dylib
+
       - name: Locate dylib
         run: |
           find XVideoMax/.theos -name '*.dylib' -print
@@ -27,7 +31,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: XVideoMax-dylib
-          path: |
-            XVideoMax/.theos/obj/**/*.dylib
-            XVideoMax/.theos/obj/*.dylib
+          path: XVideoMax/.theos/obj/debug/XVideoMax.dylib
           if-no-files-found: error
