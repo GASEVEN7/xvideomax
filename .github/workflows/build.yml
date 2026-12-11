@@ -1,0 +1,33 @@
+name: Build XVideoMax.dylib
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Randomblock1/theos-action@v1
+        with:
+          theos-dir: theos
+
+      - name: Build tweak (dylib)
+        run: |
+          cd XVideoMax
+          make clean || true
+          make
+
+      - name: Locate dylib
+        run: |
+          find XVideoMax/.theos -name '*.dylib' -print
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XVideoMax-dylib
+          path: |
+            XVideoMax/.theos/obj/**/*.dylib
+            XVideoMax/.theos/obj/*.dylib
+          if-no-files-found: error
