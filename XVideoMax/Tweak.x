@@ -96,10 +96,6 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
     return 2; // 0=低 1=中 2=高
 }
 
-- (void)setCurrentValue:(long long)value {
-    %orig(2);
-}
-
 - (BOOL)isHighQualityEnabledForVideoQuality:(long long)quality wifiOn:(BOOL)wifiOn {
     return YES;
 }
