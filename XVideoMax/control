@@ -1,0 +1,9 @@
+Package: com.xvideomax.tweak
+Name: XVideoMax
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: Force highest video quality: no bitrate cap + HLS master playlist rewritten to top variant.
+Maintainer: local
+Author: local
+Section: Tweaks
+Depends: mobilesubstrate
