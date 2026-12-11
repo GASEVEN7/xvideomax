@@ -1,52 +1,83 @@
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 
-// XVideoMax
-// 1) 强制 X 的「视频质量」始终为最高档（T1VideoQualitySettings.currentValue == 2）
-// 2) AVPlayerItem 码率上限恒为 0（不设上限，不因网络自降）
-// 3) 对 m3u8 主播放列表：抓下来解析 #EXT-X-STREAM-INF，改写成 BANDWIDTH 最大的变体
-//    -> 起播即最高码率，不再“先糊后清”
-// 只 hook 系统/A 层 selectors；类不存在时 substrate 会跳过，不会崩。
+// XVideoMax v2
+// 1) T1VideoQualitySettings.currentValue == 2（最高档）
+// 2) AVPlayerItem preferredPeakBitRate == 0（不限码率）
+// 3) m3u8 主播放列表 -> 改写成 BANDWIDTH 最大的变体（起播即最高，不再先糊后清）
+//    - 抓取带 Referer/Cookie（覆盖需要登录态的受保护视频）
+//    - 失败重试：主线程 2 次(0.6s/次)，后台 3 次(2.5s/次)
+//    - 成功缓存 1 小时，失败缓存 60 秒（不再一次失败锁死整个会话）
 
 static NSMutableDictionary *gHLSCache;
 static NSLock *gHLSLock;
 static dispatch_once_t gHLSOnce;
+
+#define XVM_SUCCESS_TTL 3600.0
+#define XVM_FAILURE_TTL 60.0
 
 static BOOL XVM_IsTwitterVideoHost(NSString *s) {
     return [s containsString:@"video.twimg.com"] || [s containsString:@"video.x.com"] ||
            [s containsString:@"video-upload.x.com"];
 }
 
-static NSString *XVM_Fetch(NSURL *url) {
+// 单次抓取，失败返回 nil
+static NSString *XVM_Fetch(NSURL *url, NSTimeInterval timeout) {
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.timeoutInterval = timeout + 0.5;
+    [req setValue:@"https://x.com/" forHTTPHeaderField:@"Referer"];
+    NSArray<NSHTTPCookie *> *cookies = [[NSHTTPCookieStorage sharedHTTPCookieStorage] cookiesForURL:url];
+    if (cookies.count > 0) {
+        NSDictionary *headers = [NSHTTPCookie requestHeaderFieldsWithCookies:cookies];
+        for (NSString *k in headers) [req setValue:headers[k] forHTTPHeaderField:k];
+    }
+
     __block NSData *data = nil;
+    __block long status = 0;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:url
-                                                             completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+    NSURLSessionDataTask *task =
+        [[NSURLSession sharedSession] dataTaskWithRequest:req
+                                       completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
         data = d;
+        if ([r isKindOfClass:[NSHTTPURLResponse class]]) status = ((NSHTTPURLResponse *)r).statusCode;
         dispatch_semaphore_signal(sem);
     }];
     [task resume];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)));
-    if (!data) return nil;
-    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
+    if (!data || status >= 400) return nil;
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (![text containsString:@"#EXTM3U"]) return nil;
+    return text;
 }
 
-// 返回最高 BANDWIDTH 的变体绝对 URL；抓不到返回 nil
 static NSString *XVM_HighestVariant(NSString *masterURLString) {
     dispatch_once(&gHLSOnce, ^{
         gHLSCache = [NSMutableDictionary new];
         gHLSLock = [NSLock new];
     });
 
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
     [gHLSLock lock];
-    id cached = gHLSCache[masterURLString];
+    NSDictionary *hit = gHLSCache[masterURLString];
     [gHLSLock unlock];
-    if (cached) return (cached == [NSNull null]) ? nil : cached;
+    if (hit && now < [hit[@"e"] doubleValue]) {
+        id v = hit[@"v"];
+        return (v == [NSNull null]) ? nil : v;
+    }
 
     NSURL *master = [NSURL URLWithString:masterURLString];
-    NSString *text = master ? XVM_Fetch(master) : nil;
-    NSString *result = nil;
+    NSString *text = nil;
+    if (master) {
+        BOOL mainThread = [NSThread isMainThread];
+        int attempts = mainThread ? 2 : 3;
+        NSTimeInterval per = mainThread ? 0.6 : 2.5;
+        for (int i = 0; i < attempts; i++) {
+            text = XVM_Fetch(master, per);
+            if (text) break;
+        }
+    }
 
+    NSString *result = nil;
     if (text.length > 0) {
         NSArray *lines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
         long long best = -1;
@@ -58,10 +89,11 @@ static NSString *XVM_HighestVariant(NSString *masterURLString) {
             if (br.location == NSNotFound) continue;
             long long bw = [[line substringFromIndex:NSMaxRange(br)] longLongValue];
 
-            for (NSUInteger j = i + 1; j < lines.count; j++) {
+            for (NSUInteger j = i + 1; j < lines.count && j <= i + 6; j++) {
                 NSString *nx = [lines[j] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                 if (nx.length == 0) continue;
-                if ([nx hasPrefix:@"#"]) break;
+                if ([nx hasPrefix:@"#EXT-X-STREAM-INF"]) break;
+                if ([nx hasPrefix:@"#"]) continue;
                 if (bw > best) {
                     best = bw;
                     NSURL *varURL = [NSURL URLWithString:nx relativeToURL:master];
@@ -72,8 +104,9 @@ static NSString *XVM_HighestVariant(NSString *masterURLString) {
         }
     }
 
+    NSTimeInterval exp = now + (result ? XVM_SUCCESS_TTL : XVM_FAILURE_TTL);
     [gHLSLock lock];
-    gHLSCache[masterURLString] = result ?: (id)[NSNull null];
+    gHLSCache[masterURLString] = @{ @"v": result ?: (id)[NSNull null], @"e": @(exp) };
     [gHLSLock unlock];
     return result;
 }
