@@ -295,6 +295,9 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
 %end
 
 // ---------------- 2) HLS 主列表改写 ----------------
+// v6：整段停用。自定义 scheme 会让 AVFoundation 拒绝加载（表现就是「播放不了/内容不可用」）。
+// 勾子代码保留在下面仅作参考，编译不生效。
+#if 0
 %hook AVURLAsset
 
 - (instancetype)initWithURL:(NSURL *)URL options:(NSDictionary *)options {
@@ -317,6 +320,7 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
 }
 
 %end
+#endif
 
 // ---------------- 3) 码率上限取消 ----------------
 %hook AVPlayerItem
