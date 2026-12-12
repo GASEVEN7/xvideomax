@@ -21,9 +21,11 @@ jobs:
           SDK=$(find "$THEOS/sdks" -maxdepth 1 -name "iPhoneOS*.sdk" | sort -V | tail -1)
           echo "sdk: $SDK"
           "$CLANG" -target arm64-apple-ios15.0 -isysroot "$SDK" -dynamiclib -fobjc-arc \
+            -x objective-c \
             -framework Foundation -framework AVFoundation \
             -install_name @executable_path/Frameworks/XVideoMax.dylib \
             -o XVideoMax.dylib XVideoMax/Tweak.x
+          strings -a XVideoMax.dylib | grep -c "XVM" || true
           file XVideoMax.dylib || true
       - uses: actions/upload-artifact@v4
         with:
