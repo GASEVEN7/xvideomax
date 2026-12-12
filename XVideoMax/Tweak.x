@@ -231,26 +231,61 @@ static void XVM_InitState(void) {
 }
 @end
 
-// Fetch + rewrite, then hand back a custom-scheme URL. nil when not applicable.
-static NSString *XVM_Intercept(NSURL *url, NSString **outKey) {
+// Parse a master playlist and return the best variant. nil when unusable.
+static NSDictionary *XVM_PickVariant(NSString *text, NSURL *base) {
+    if (![text containsString:@"#EXT-X-STREAM-INF"]) return nil;
+    NSMutableArray *variants = [NSMutableArray array];
+    BOOL audioSplit = NO;
+    NSString *pending = nil;
+    for (NSString *raw in [text componentsSeparatedByString:@"\n"]) {
+        NSString *l = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (l.length == 0) continue;
+        if ([l hasPrefix:@"#EXT-X-MEDIA:"]) {
+            NSString *attrs = [l substringFromIndex:13];
+            if ([[XVM_Attr(attrs, @"TYPE") lowercaseString] isEqualToString:@"audio"]) audioSplit = YES;
+        } else if ([l hasPrefix:@"#EXT-X-STREAM-INF:"]) {
+            pending = [l substringFromIndex:18];
+        } else if ([l hasPrefix:@"#EXT"]) {
+            continue;
+        } else if (pending) {
+            NSURL *abs = XVM_AbsoluteURL(l, base);
+            if (abs) {
+                long long bw = [(XVM_Attr(pending, @"BANDWIDTH") ?: @"0") longLongValue];
+                [variants addObject:@{@"uri": abs.absoluteString, @"bw": @(bw)}];
+            }
+            pending = nil;
+        }
+    }
+    if (variants.count == 0) return nil;
+    [variants sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        long long ba = [a[@"bw"] longLongValue], bb = [b[@"bw"] longLongValue];
+        if (ba == bb) return NSOrderedSame;
+        return bb > ba ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    NSDictionary *best = variants[0];
+    return @{@"uri": best[@"uri"], @"bw": best[@"bw"], @"audioSplit": @(audioSplit), @"count": @(variants.count)};
+}
+
+// Fetch the master and return the best variant absolute URL. nil => keep original.
+static NSString *XVM_BestURL(NSURL *url) {
     NSData *data = XVM_Fetch(url);
     if (!data) {
         XVM_Alert(@"fetch", [NSString stringWithFormat:@"fetch failed: %@", url.lastPathComponent]);
         return nil;
     }
     NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    NSString *rewritten = text ? XVM_Rewrite(text, url) : nil;
-    if (!rewritten.length) {
-        XVM_Alert(@"nostream", [NSString stringWithFormat:@"no STREAM-INF in %@", url.lastPathComponent]);
+    NSDictionary *pick = text ? XVM_PickVariant(text, url) : nil;
+    if (!pick) {
+        XVM_Alert(@"nostream", @"no STREAM-INF");
         return nil;
     }
-    XVM_Alert(@"ok", [NSString stringWithFormat:@"rewritten %@ (%lu chars)", url.lastPathComponent, (unsigned long)rewritten.length]);
-
-    NSString *key = [[NSUUID UUID].UUIDString.lowercaseString stringByAppendingString:@".m3u8"];
-    NSData *payload = [rewritten dataUsingEncoding:NSUTF8StringEncoding];
-    @synchronized (XVM_Payload) { XVM_Payload[key] = @{@"data": payload ?: [NSData data]}; }
-    if (outKey) *outKey = key;
-    return [NSString stringWithFormat:@"xvmhls://xvm/%@", key];
+    if ([pick[@"audioSplit"] boolValue]) {
+        XVM_Alert(@"audiosplit", @"audio in separate playlist, fallback");
+        return nil;
+    }
+    NSString *best = pick[@"uri"];
+    XVM_Alert(@"pick", [NSString stringWithFormat:@"variant %@ bw=%lld", [NSURL URLWithString:best].lastPathComponent, [pick[@"bw"] longLongValue]]);
+    return best;
 }
 
 @interface AVURLAsset (XVM)
@@ -266,28 +301,15 @@ static NSString *XVM_Intercept(NSURL *url, NSString **outKey) {
         if ([scheme isEqualToString:@"https"] &&
             ([host hasSuffix:@".twimg.com"] || [host hasSuffix:@".x.com"] || [host isEqualToString:@"x.com"]) &&
             [URL.path containsString:@".m3u8"]) {
-            NSString *key = nil;
-            NSString *custom = XVM_Intercept(URL, &key);
-            if (custom) {
-                AVURLAsset *asset = [self xvm_initWithURL:[NSURL URLWithString:custom] options:options];
+            NSString *best = XVM_BestURL(URL);
+            if (best) {
+                AVURLAsset *asset = [self xvm_initWithURL:[NSURL URLWithString:best] options:options];
                 if (asset) {
-                    XVMResolver *resolver = [XVMResolver new];
-                    resolver.key = key;
-                    id loader = (id)asset.resourceLoader;
-                    if ([loader respondsToSelector:@selector(setDelegate:)]) {
-                        [loader performSelector:@selector(setDelegate:) withObject:resolver];
-                    } else {
-                        @try { [loader setValue:resolver forKey:@"delegate"]; } @catch (NSException *e) {}
-                    }
-                    @synchronized (XVM_Resolvers) {
-                        [XVM_Resolvers addObject:resolver];
-                        if (XVM_Resolvers.count > 64) [XVM_Resolvers removeObjectAtIndex:0];
-                    }
-                    NSLog(@"[XVM] replaced asset %@ -> %@", URL.lastPathComponent, key);
+                    NSLog(@"[XVM] variant asset %@ -> %@", URL.lastPathComponent, [NSURL URLWithString:best].lastPathComponent);
                     return asset;
                 }
             }
-            NSLog(@"[XVM] no rewrite for %@, using original", URL.lastPathComponent);
+            NSLog(@"[XVM] keep original %@", URL.lastPathComponent);
         }
     } @catch (NSException *e) {
         NSLog(@"[XVM] exception: %@", e);
