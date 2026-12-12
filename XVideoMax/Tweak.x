@@ -1,6 +1,211 @@
 #import <Foundation/Foundation.h>
+#import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 
+// ============================================================
+// XVideoMax — force the TOP HLS variant from the first frame.
+//
+// X requests video.twimg.com ... .m3u8 (HLS master) and AVPlayer's ABR
+// then starts on a low variant and ramps up. We intercept the asset
+// creation, fetch the tiny master playlist ourselves, rewrite it to a
+// single top-resolution variant (audio group preserved, all URIs made
+// absolute), write it to a local file and hand AVPlayer that file URL.
+// Result: the player only ever sees the highest variant.
+// ============================================================
+
+static NSString *XVM_Attr(NSString *attrs, NSString *key) {
+    NSMutableString *cur = [NSMutableString string];
+    NSMutableArray *parts = [NSMutableArray array];
+    BOOL q = NO;
+    for (NSUInteger i = 0; i < attrs.length; i++) {
+        unichar c = [attrs characterAtIndex:i];
+        if (c == '"') q = !q;
+        if (c == ',' && !q) {
+            [parts addObject:[cur copy]];
+            [cur setString:@""];
+        } else {
+            [cur appendFormat:@"%C", c];
+        }
+    }
+    [parts addObject:[cur copy]];
+
+    NSString *pre = [key stringByAppendingString:@"="];
+    for (NSString *p in parts) {
+        NSString *t = [p stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (![t hasPrefix:pre]) continue;
+        NSString *v = [t substringFromIndex:pre.length];
+        if (v.length > 1 && [v hasPrefix:@"\""] && [v hasSuffix:@"\""])
+            v = [v substringWithRange:NSMakeRange(1, v.length - 2)];
+        return v;
+    }
+    return nil;
+}
+
+static NSURL *XVM_AbsoluteURL(NSString *uri, NSURL *base) {
+    if (uri.length == 0) return nil;
+    NSURL *u = [NSURL URLWithString:uri];
+    if (u.scheme.length) return u;
+    return [NSURL URLWithString:uri relativeToURL:base];
+}
+
+// Replace URI="..." inside an #EXT-X-MEDIA line with an absolute URL.
+static NSString *XVM_AbsolutizeMediaLine(NSString *line, NSURL *base) {
+    NSString *uri = XVM_Attr(line, @"URI");
+    if (!uri) return line;
+    NSURL *abs = XVM_AbsoluteURL(uri, base);
+    if (!abs) return line;
+    NSString *old = [NSString stringWithFormat:@"URI=\"%@\"", uri];
+    NSString *neu = [NSString stringWithFormat:@"URI=\"%@\"", abs.absoluteString];
+    if ([line containsString:old]) return [line stringByReplacingOccurrencesOfString:old withString:neu];
+    return line;
+}
+
+// Fetch the master playlist synchronously. Returns nil on any failure.
+static NSData *XVM_Fetch(NSURL *url) {
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.timeoutInterval = 4.0;
+    [req setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148" forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"https://x.com/" forHTTPHeaderField:@"Referer"];
+    [req setValue:@"*/*" forHTTPHeaderField:@"Accept"];
+
+    __block NSData *out = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            if (!err && data.length) out = data;
+            dispatch_semaphore_signal(sem);
+        }];
+    [task resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    return out;
+}
+
+// Rewrite a master playlist so that only the best variant survives.
+static NSString *XVM_Rewrite(NSString *text, NSURL *base) {
+    if (![text containsString:@"#EXT-X-STREAM-INF"]) return nil;
+
+    NSMutableArray *mediaLines = [NSMutableArray array];
+    NSMutableArray *audioGroups = [NSMutableArray array];
+    NSMutableArray *variants = [NSMutableArray array]; // @{attr, uri, bw}
+
+    NSArray *lines = [text componentsSeparatedByString:@"\n"];
+    NSString *pending = nil;
+    for (NSString *raw in lines) {
+        NSString *l = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (l.length == 0) continue;
+
+        if ([l hasPrefix:@"#EXT-X-MEDIA:"]) {
+            NSString *attrs = [l substringFromIndex:13];
+            if ([[XVM_Attr(attrs, @"TYPE") lowercaseString] isEqualToString:@"audio"]) {
+                NSString *grp = XVM_Attr(attrs, @"GROUP-ID");
+                if (grp) [audioGroups addObject:grp];
+            }
+            [mediaLines addObject:XVM_AbsolutizeMediaLine(l, base)];
+        } else if ([l hasPrefix:@"#EXT-X-STREAM-INF:"]) {
+            pending = [l substringFromIndex:18];
+        } else if ([l hasPrefix:@"#"]) {
+            continue; // EXT-X-VERSION / I-FRAME etc. dropped
+        } else if (pending) {
+            NSURL *abs = XVM_AbsoluteURL(l, base);
+            if (abs) {
+                long long bw = [[XVM_Attr(pending, @"BANDWIDTH") ?: @"0"] longLongValue];
+                [variants addObject:@{@"attr": pending, @"uri": abs.absoluteString, @"bw": @(bw)}];
+            }
+            pending = nil;
+        }
+    }
+    if (variants.count == 0) return nil;
+
+    NSArray *sorted = [variants sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"bw"] compare:a[@"bw"]];
+    }];
+
+    NSDictionary *chosen = nil;
+    for (NSDictionary *v in sorted) {
+        NSString *grp = XVM_Attr(v[@"attr"], @"AUDIO");
+        if (grp && [audioGroups containsObject:grp]) { chosen = v; break; }
+    }
+    if (!chosen) chosen = sorted.firstObject;
+
+    NSMutableString *out = [NSMutableString stringWithString:@"#EXTM3U\n#EXT-X-VERSION:6\n"];
+    for (NSString *m in mediaLines) [out appendFormat:@"%@\n", m];
+    [out appendFormat:@"#EXT-X-STREAM-INF:%@\n%@\n", chosen[@"attr"], chosen[@"uri"]];
+    return out;
+}
+
+static NSMutableDictionary *XVM_Cache = nil;
+static NSLock *XVM_Lock = nil;
+
+static NSString *XVM_Serve(NSURL *url) {
+    @synchronized ([XVM_Cache class]) {
+        if (!XVM_Cache) {
+            XVM_Cache = [NSMutableDictionary dictionary];
+            XVM_Lock = [NSLock new];
+        }
+    }
+    NSString *key = url.absoluteString;
+
+    [XVM_Lock lock];
+    id cached = XVM_Cache[key];
+    [XVM_Lock unlock];
+    if (cached) return [cached isEqual:@"-"] ? nil : cached;
+
+    NSString *result = nil;
+    NSData *data = XVM_Fetch(url);
+    if (data) {
+        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        NSString *rewritten = text ? XVM_Rewrite(text, url) : nil;
+        if (rewritten) {
+            NSString *name = [NSString stringWithFormat:@"xvm-%08lx.m3u8", (unsigned long)([key hash] & 0xffffffffUL)];
+            NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+            if ([rewritten writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]) {
+                result = path;
+                NSLog(@"[XVM] top variant served: %@ -> %@", key, path);
+            }
+        }
+    }
+
+    [XVM_Lock lock];
+    XVM_Cache[key] = result ?: @"-";
+    [XVM_Lock unlock];
+    return result;
+}
+
+@interface AVURLAsset (XVM)
+- (instancetype)xvm_initWithURL:(NSURL *)URL options:(NSDictionary *)options;
+@end
+
+@implementation AVURLAsset (XVM)
+- (instancetype)xvm_initWithURL:(NSURL *)URL options:(NSDictionary *)options {
+    @try {
+        NSString *scheme = URL.scheme.lowercaseString;
+        NSString *host = URL.host.lowercaseString;
+        if ([scheme isEqualToString:@"https"] &&
+            ([host hasSuffix:@".twimg.com"] || [host hasSuffix:@".x.com"] || [host isEqualToString:@"x.com"]) &&
+            [URL.path containsString:@".m3u8"]) {
+            NSString *path = XVM_Serve(URL);
+            if (path) {
+                NSLog(@"[XVM] asset replaced with local master: %@", URL.lastPathComponent);
+                return [self xvm_initWithURL:[NSURL fileURLWithPath:path] options:options];
+            }
+            NSLog(@"[XVM] master rewrite failed, fallback: %@", URL.lastPathComponent);
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[XVM] exception: %@", e);
+    }
+    return [self xvm_initWithURL:URL options:options];
+}
+@end
+
 __attribute__((constructor)) static void XVM_Init(void) {
-    NSLog(@"[XVM] loaded, no hooks installed");
+    @autoreleasepool {
+        Method orig = class_getInstanceMethod([AVURLAsset class], @selector(initWithURL:options:));
+        Method repl = class_getInstanceMethod([AVURLAsset class], @selector(xvm_initWithURL:options:));
+        if (orig && repl) {
+            method_exchangeImplementations(orig, repl);
+            NSLog(@"[XVM] hooked -[AVURLAsset initWithURL:options:]");
+        } else {
+            NSLog(@"[XVM] hook failed");
+        }
+    }
 }
