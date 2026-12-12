@@ -1,35 +1,23 @@
-name: Build XVideoMax.dylib
-
+name: build
 on:
   push:
+    branches: [main]
   workflow_dispatch:
-
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
-
-      - uses: Randomblock1/theos-action@v1
-        with:
-          theos-dir: ${{ github.workspace }}/theos
-
-      - name: Build tweak (dylib)
+      - name: Build dylib (no substrate, no logos)
         run: |
-          cd XVideoMax
-          make clean || true
-          make
-
-      - name: Point substrate dependency at bundled ElleKit
-        run: |
-          python3 tools/fix_deps.py XVideoMax/.theos/obj/debug/XVideoMax.dylib
-
-      - name: Locate dylib
-        run: |
-          find XVideoMax/.theos -name '*.dylib' -print
-
+          set -e
+          FLAGS="-dynamiclib -fobjc-arc -fmodules -mios-version-min=15.0 -framework Foundation -framework AVFoundation -install_name @executable_path/Frameworks/XVideoMax.dylib"
+          xcrun -sdk iphoneos clang -arch arm64 $FLAGS -o /tmp/x_arm64.dylib XVideoMax/Tweak.x
+          xcrun -sdk iphoneos clang -arch arm64e $FLAGS -o /tmp/x_arm64e.dylib XVideoMax/Tweak.x
+          lipo -create /tmp/x_arm64.dylib /tmp/x_arm64e.dylib -output XVideoMax.dylib
+          lipo -info XVideoMax.dylib
+          otool -L XVideoMax.dylib
       - uses: actions/upload-artifact@v4
         with:
           name: XVideoMax-dylib
-          path: XVideoMax/.theos/obj/debug/XVideoMax.dylib
-          if-no-files-found: error
+          path: XVideoMax.dylib
