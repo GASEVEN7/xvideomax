@@ -108,7 +108,7 @@ static NSString *XVM_Rewrite(NSString *text, NSURL *base) {
         } else if (pending) {
             NSURL *abs = XVM_AbsoluteURL(l, base);
             if (abs) {
-                long long bw = [[XVM_Attr(pending, @"BANDWIDTH") ?: @"0"] longLongValue];
+                long long bw = [(XVM_Attr(pending, @"BANDWIDTH") ?: @"0") longLongValue];
                 [variants addObject:@{@"attr": pending, @"uri": abs.absoluteString, @"bw": @(bw)}];
             }
             pending = nil;
