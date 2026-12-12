@@ -175,6 +175,32 @@ static NSString *XVM_MasterText(NSString *masterURLString) {
     return text;
 }
 
+// 只读缓存（绝不联网），主线程专用；未命中返回 nil
+static NSString *XVM_CachedMasterText(NSString *masterURLString) {
+    dispatch_once(&gOnce, ^{
+        gMasterCache = [NSMutableDictionary new];
+        gSynth = [NSMutableDictionary new];
+        gLock = [NSLock new];
+    });
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    [gLock lock];
+    NSDictionary *hit = gMasterCache[masterURLString];
+    [gLock unlock];
+    if (hit && now < [hit[@"e"] doubleValue]) {
+        id t = hit[@"text"];
+        if ([t isKindOfClass:[NSString class]]) return t;
+        return nil; // 缓存的是失败结果
+    }
+    return XVM_DiskRead(masterURLString, XVM_TTL);
+}
+
+// 后台预取：主线程不等待网络，先返回原地址，缓存热了下次就命中
+static void XVM_PrefetchMaster(NSString *masterURLString) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        XVM_MasterText(masterURLString);
+    });
+}
+
 static NSString *XVM_Resolve(NSString *rel, NSURL *base) {
     if (rel.length == 0) return nil;
     NSURL *u = [NSURL URLWithString:rel relativeToURL:base];
@@ -251,12 +277,23 @@ static NSString *XVM_SynthMaster(NSString *text, NSURL *base) {
 }
 
 static NSURL *XVM_MaybeRewrite(NSURL *url) {
+  @try {
     NSString *s = url.absoluteString;
     if (s.length == 0) return url;
     if ([s rangeOfString:@".m3u8"].location == NSNotFound) return url;
     if (!XVM_IsTwitterVideoHost(s)) return url;
 
-    NSString *text = XVM_MasterText(s);
+    NSString *text = nil;
+    if ([NSThread isMainThread]) {
+        // 主线程绝不联网：X 启动时会预加载时间线视频，同步抓 m3u8 会拖死主线程导致被系统杀掉
+        text = XVM_CachedMasterText(s);
+        if (!text) {
+            XVM_PrefetchMaster(s);
+            return url;
+        }
+    } else {
+        text = XVM_MasterText(s);
+    }
     if (!text) return url;
 
     // 变体播放列表本身没有 STREAM-INF，不是 master，不处理
@@ -286,6 +323,9 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
     gSynth[keyName] = @{ @"text": synth, @"e": @([[NSDate date] timeIntervalSince1970] + XVM_TTL) };
     [gLock unlock];
     return [NSURL URLWithString:[NSString stringWithFormat:@"xvmhls://master/%@", keyName]];
+  } @catch (NSException *e) {
+    return url;
+  }
 }
 
 // ---------------- 1) 画质设置：始终最高档 ----------------
@@ -302,32 +342,41 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
 %end
 
 // ---------------- 2) HLS 主列表改写 ----------------
-// v2：修复 v3/v5 的两个致命 bug：
-//   1) 自定义 URL 是 xvmhls://master/<uuid>.m3u8，但缓存 key 存的是 <uuid>，delegate 用
-//      lastPathComponent 查不到 -> 请求永远挂起 -> 「内容不可用」。现在两边都用 <uuid>.m3u8。
-//   2) 自定义 scheme 若初始化出 nil asset，立刻退回原始 https URL，保证视频至少能播。
+// v3：v2 在真机上闪退。怀疑点是启动阶段 X 预加载时间线视频时，钩子里同步抓 m3u8 拖死主线程
+//     （watchdog 直接杀进程），或 AVFoundation 抛异常。v3 的策略：
+//   1) 主线程只读缓存、绝不联网；未命中就立刻返回原地址，并丢一个后台任务去预热缓存。
+//   2) 非主线程（播放器自己的线程）才允许同步抓取。
+//   3) 整个改写流程 + 两个钩子都包 @try/@catch，任何异常都退回原始 URL，不让 app 崩。
 %hook AVURLAsset
 
 - (instancetype)initWithURL:(NSURL *)URL options:(NSDictionary *)options {
-    NSURL *u = XVM_MaybeRewrite(URL);
-    id asset = %orig(u, options);
-    if (!asset && u != URL) asset = %orig(URL, options); // 改写失败就退回原地址
-    if ([u.scheme isEqualToString:@"xvmhls"] && [asset isKindOfClass:[AVURLAsset class]]) {
-        [[(AVURLAsset *)asset resourceLoader] setDelegate:[XVMPlaylistLoader shared]
-                                                    queue:dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)];
+    @try {
+        NSURL *u = XVM_MaybeRewrite(URL);
+        id asset = %orig(u, options);
+        if (!asset && u != URL) asset = %orig(URL, options); // 改写失败就退回原地址
+        if ([u.scheme isEqualToString:@"xvmhls"] && [asset isKindOfClass:[AVURLAsset class]]) {
+            [[(AVURLAsset *)asset resourceLoader] setDelegate:[XVMPlaylistLoader shared]
+                                                        queue:dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)];
+        }
+        return asset;
+    } @catch (NSException *e) {
+        return %orig(URL, options);
     }
-    return asset;
 }
 
 + (instancetype)URLAssetWithURL:(NSURL *)URL options:(NSDictionary *)options {
-    NSURL *u = XVM_MaybeRewrite(URL);
-    AVURLAsset *asset = %orig(u, options);
-    if (!asset && u != URL) asset = %orig(URL, options); // 改写失败就退回原地址
-    if ([asset isKindOfClass:[AVURLAsset class]] && [asset.URL.scheme isEqualToString:@"xvmhls"]) {
-        [asset.resourceLoader setDelegate:[XVMPlaylistLoader shared]
-                                    queue:dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)];
+    @try {
+        NSURL *u = XVM_MaybeRewrite(URL);
+        AVURLAsset *asset = %orig(u, options);
+        if (!asset && u != URL) asset = %orig(URL, options); // 改写失败就退回原地址
+        if ([asset isKindOfClass:[AVURLAsset class]] && [asset.URL.scheme isEqualToString:@"xvmhls"]) {
+            [asset.resourceLoader setDelegate:[XVMPlaylistLoader shared]
+                                        queue:dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)];
+        }
+        return asset;
+    } @catch (NSException *e) {
+        return %orig(URL, options);
     }
-    return asset;
 }
 
 %end
