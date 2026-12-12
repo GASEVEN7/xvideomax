@@ -325,8 +325,4 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
     %orig(0.0);
 }
 
-- (void)setAutomaticallyWaitsToMinimizeStalling:(BOOL)waits {
-    %orig(NO); // 不为“防卡顿”延迟起播，首帧更早
-}
-
 %end
