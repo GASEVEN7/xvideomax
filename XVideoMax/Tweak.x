@@ -76,7 +76,13 @@ static void XVM_DiskWrite(NSString *masterURL, NSString *text) {
     [gLock lock];
     NSDictionary *hit = gSynth[key];
     [gLock unlock];
-    if (!hit) return NO;
+    if (!hit) {
+        // 查不到就别让请求一直挂着，否则播放器会卡在“加载中”
+        [request finishLoadingWithError:[NSError errorWithDomain:@"XVideoMax"
+                                                            code:1
+                                                        userInfo:@{NSLocalizedDescriptionKey: @"synth master missing"}]];
+        return YES;
+    }
 
     NSData *data = [hit[@"text"] dataUsingEncoding:NSUTF8StringEncoding];
     AVAssetResourceLoadingContentInformationRequest *ci = request.contentInformationRequest;
@@ -270,15 +276,16 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
     NSString *synth = XVM_SynthMaster(text, url);
     if (!synth) return url;
     NSString *uuid = [[[NSUUID UUID].UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""] lowercaseString];
+    NSString *keyName = [uuid stringByAppendingString:@".m3u8"]; // 必须和 URL 的 lastPathComponent 一致
     dispatch_once(&gOnce, ^{
         gMasterCache = [NSMutableDictionary new];
         gSynth = [NSMutableDictionary new];
         gLock = [NSLock new];
     });
     [gLock lock];
-    gSynth[uuid] = @{ @"text": synth, @"e": @([[NSDate date] timeIntervalSince1970] + XVM_TTL) };
+    gSynth[keyName] = @{ @"text": synth, @"e": @([[NSDate date] timeIntervalSince1970] + XVM_TTL) };
     [gLock unlock];
-    return [NSURL URLWithString:[NSString stringWithFormat:@"xvmhls://master/%@.m3u8", uuid]];
+    return [NSURL URLWithString:[NSString stringWithFormat:@"xvmhls://master/%@", keyName]];
 }
 
 // ---------------- 1) 画质设置：始终最高档 ----------------
@@ -295,14 +302,16 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
 %end
 
 // ---------------- 2) HLS 主列表改写 ----------------
-// v6：整段停用。自定义 scheme 会让 AVFoundation 拒绝加载（表现就是「播放不了/内容不可用」）。
-// 勾子代码保留在下面仅作参考，编译不生效。
-#if 0
+// v2：修复 v3/v5 的两个致命 bug：
+//   1) 自定义 URL 是 xvmhls://master/<uuid>.m3u8，但缓存 key 存的是 <uuid>，delegate 用
+//      lastPathComponent 查不到 -> 请求永远挂起 -> 「内容不可用」。现在两边都用 <uuid>.m3u8。
+//   2) 自定义 scheme 若初始化出 nil asset，立刻退回原始 https URL，保证视频至少能播。
 %hook AVURLAsset
 
 - (instancetype)initWithURL:(NSURL *)URL options:(NSDictionary *)options {
     NSURL *u = XVM_MaybeRewrite(URL);
     id asset = %orig(u, options);
+    if (!asset && u != URL) asset = %orig(URL, options); // 改写失败就退回原地址
     if ([u.scheme isEqualToString:@"xvmhls"] && [asset isKindOfClass:[AVURLAsset class]]) {
         [[(AVURLAsset *)asset resourceLoader] setDelegate:[XVMPlaylistLoader shared]
                                                     queue:dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)];
@@ -311,7 +320,9 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
 }
 
 + (instancetype)URLAssetWithURL:(NSURL *)URL options:(NSDictionary *)options {
-    AVURLAsset *asset = %orig(XVM_MaybeRewrite(URL), options);
+    NSURL *u = XVM_MaybeRewrite(URL);
+    AVURLAsset *asset = %orig(u, options);
+    if (!asset && u != URL) asset = %orig(URL, options); // 改写失败就退回原地址
     if ([asset isKindOfClass:[AVURLAsset class]] && [asset.URL.scheme isEqualToString:@"xvmhls"]) {
         [asset.resourceLoader setDelegate:[XVMPlaylistLoader shared]
                                     queue:dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)];
@@ -320,7 +331,6 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
 }
 
 %end
-#endif
 
 // ---------------- 3) 码率上限取消 ----------------
 %hook AVPlayerItem
