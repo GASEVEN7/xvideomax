@@ -5,18 +5,25 @@ on:
   workflow_dispatch:
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build dylib (no substrate, no logos)
+      - uses: Randomblock1/theos-action@v1
+        with:
+          theos-dir: ${{ github.workspace }}/theos
+      - name: Build plain dylib (no substrate, no logos)
         run: |
           set -e
-          FLAGS="-dynamiclib -fobjc-arc -fmodules -mios-version-min=15.0 -framework Foundation -framework AVFoundation -install_name @executable_path/Frameworks/XVideoMax.dylib"
-          xcrun -sdk iphoneos clang -arch arm64 $FLAGS -o /tmp/x_arm64.dylib XVideoMax/Tweak.x
-          xcrun -sdk iphoneos clang -arch arm64e $FLAGS -o /tmp/x_arm64e.dylib XVideoMax/Tweak.x
-          lipo -create /tmp/x_arm64.dylib /tmp/x_arm64e.dylib -output XVideoMax.dylib
-          lipo -info XVideoMax.dylib
-          otool -L XVideoMax.dylib
+          CLANG=$(find "$THEOS/toolchain" -name clang -type f | head -1)
+          echo "clang: $CLANG"
+          SDK=$(find "$THEOS/sdks" -maxdepth 1 -name "*.sdk" | sort | head -1)
+          echo "sdk: $SDK"
+          "$CLANG" -target arm64-apple-ios15.0 -isysroot "$SDK" -dynamiclib -fobjc-arc \
+            -framework Foundation -framework AVFoundation \
+            -install_name @executable_path/Frameworks/XVideoMax.dylib \
+            -o XVideoMax.dylib XVideoMax/Tweak.x
+          file XVideoMax.dylib || true
+          otool -L XVideoMax.dylib 2>/dev/null || llvm-objdump --macho --dylibs-used XVideoMax.dylib 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         with:
           name: XVideoMax-dylib
