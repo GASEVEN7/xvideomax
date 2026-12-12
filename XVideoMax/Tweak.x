@@ -231,7 +231,7 @@ static void XVM_InitState(void) {
 }
 @end
 
-// Parse a master playlist and return the best variant. nil when unusable.
+// Pick the best playable variant; nil when this is not a usable master playlist.
 static NSDictionary *XVM_PickVariant(NSString *text, NSURL *base) {
     if (![text containsString:@"#EXT-X-STREAM-INF"]) return nil;
     NSMutableArray *variants = [NSMutableArray array];
@@ -241,32 +241,47 @@ static NSDictionary *XVM_PickVariant(NSString *text, NSURL *base) {
         NSString *l = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (l.length == 0) continue;
         if ([l hasPrefix:@"#EXT-X-MEDIA:"]) {
-            NSString *attrs = [l substringFromIndex:13];
-            if ([[XVM_Attr(attrs, @"TYPE") lowercaseString] isEqualToString:@"audio"]) audioSplit = YES;
+            if ([[XVM_Attr([l substringFromIndex:13], @"TYPE") lowercaseString] isEqualToString:@"audio"]) audioSplit = YES;
         } else if ([l hasPrefix:@"#EXT-X-STREAM-INF:"]) {
-            pending = [l substringFromIndex:18];
+            pending = l;
         } else if ([l hasPrefix:@"#EXT"]) {
             continue;
         } else if (pending) {
             NSURL *abs = XVM_AbsoluteURL(l, base);
             if (abs) {
+                NSString *res = XVM_Attr(pending, @"RESOLUTION") ?: @"";
                 long long bw = [(XVM_Attr(pending, @"BANDWIDTH") ?: @"0") longLongValue];
-                [variants addObject:@{@"uri": abs.absoluteString, @"bw": @(bw)}];
+                long long px = 0;
+                NSArray *wh = [res componentsSeparatedByString:@"x"];
+                if (wh.count == 2) px = [wh[0] longLongValue] * [wh[1] longLongValue];
+                [variants addObject:@{@"uri": abs.absoluteString, @"bw": @(bw), @"res": res, @"px": @(px), @"line": pending}];
             }
             pending = nil;
         }
     }
     if (variants.count == 0) return nil;
     [variants sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        long long pa = [a[@"px"] longLongValue], pb = [b[@"px"] longLongValue];
+        if (pa != pb) return pb > pa ? NSOrderedAscending : NSOrderedDescending;
         long long ba = [a[@"bw"] longLongValue], bb = [b[@"bw"] longLongValue];
         if (ba == bb) return NSOrderedSame;
         return bb > ba ? NSOrderedAscending : NSOrderedDescending;
     }];
-    NSDictionary *best = variants[0];
-    return @{@"uri": best[@"uri"], @"bw": best[@"bw"], @"audioSplit": @(audioSplit), @"count": @(variants.count)};
+    return @{@"variants": variants, @"audioSplit": @(audioSplit)};
 }
 
-// Fetch the master and return the best variant absolute URL. nil => keep original.
+static NSString *XVM_Summary(NSDictionary *pick) {
+    NSMutableArray *parts = [NSMutableArray array];
+    int n = 0;
+    for (NSDictionary *v in pick[@"variants"]) {
+        if (n++ >= 6) { [parts addObject:@"..."]; break; }
+        BOOL needsAudio = [v[@"line"] rangeOfString:@"AUDIO="].location != NSNotFound;
+        [parts addObject:[NSString stringWithFormat:@"%@|%@|%@", v[@"res"], v[@"bw"], needsAudio ? @"A" : @"-"]];
+    }
+    return [parts componentsJoinedByString:@"\n"];
+}
+
+// Fetch the master and return the best variant's absolute https URL. nil => keep original.
 static NSString *XVM_BestURL(NSURL *url) {
     NSData *data = XVM_Fetch(url);
     if (!data) {
@@ -276,16 +291,16 @@ static NSString *XVM_BestURL(NSURL *url) {
     NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     NSDictionary *pick = text ? XVM_PickVariant(text, url) : nil;
     if (!pick) {
-        XVM_Alert(@"nostream", @"no STREAM-INF");
+        XVM_Alert(@"nostream", [NSString stringWithFormat:@"media playlist, %d chars", (int)(text.length ?: 0)]);
         return nil;
     }
-    if ([pick[@"audioSplit"] boolValue]) {
-        XVM_Alert(@"audiosplit", @"audio in separate playlist, fallback");
+    XVM_Alert(@"variants", XVM_Summary(pick));
+    NSDictionary *top = pick[@"variants"][0];
+    if ([pick[@"audioSplit"] boolValue] || [top[@"line"] rangeOfString:@"AUDIO="].location != NSNotFound) {
+        XVM_Alert(@"audiosplit", @"separate audio playlist -> fallback");
         return nil;
     }
-    NSString *best = pick[@"uri"];
-    XVM_Alert(@"pick", [NSString stringWithFormat:@"variant %@ bw=%lld", [NSURL URLWithString:best].lastPathComponent, [pick[@"bw"] longLongValue]]);
-    return best;
+    return top[@"uri"];
 }
 
 @interface AVURLAsset (XVM)
