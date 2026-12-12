@@ -133,42 +133,61 @@ static NSString *XVM_Rewrite(NSString *text, NSURL *base) {
     return out;
 }
 
-static NSMutableDictionary *XVM_Cache = nil;
-static NSLock *XVM_Lock = nil;
+static NSMutableDictionary *XVM_Payload = nil;
+static NSMutableArray *XVM_Resolvers = nil;
 
-static NSString *XVM_Serve(NSURL *url) {
-    @synchronized ([XVM_Cache class]) {
-        if (!XVM_Cache) {
-            XVM_Cache = [NSMutableDictionary dictionary];
-            XVM_Lock = [NSLock new];
+static void XVM_InitState(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        XVM_Payload = [NSMutableDictionary dictionary];
+        XVM_Resolvers = [NSMutableArray array];
+    });
+}
+
+// Custom-scheme master playlist served through AVAssetResourceLoader.
+@interface XVMResolver : NSObject <AVAssetResourceLoaderDelegate>
+@property (nonatomic, copy) NSString *key;
+@end
+
+@implementation XVMResolver
+- (BOOL)resourceLoader:(AVAssetResourceLoader *)resourceLoader
+    shouldWaitForLoadingOfRequestedResource:(AVAssetResourceLoadingRequest *)req {
+    @try {
+        if (![req.request.URL.scheme.lowercaseString isEqualToString:@"xvmhls"]) return NO;
+        NSString *key = req.request.URL.pathComponents.lastObject;
+        NSDictionary *p = nil;
+        @synchronized (XVM_Payload) { p = XVM_Payload[key]; }
+        if (!p) {
+            [req finishLoadingWithError:[NSError errorWithDomain:@"XVM" code:404 userInfo:nil]];
+            return YES;
         }
+        NSData *data = p[@"data"] ?: [NSData data];
+        req.contentInformationRequest.contentType = @"application/vnd.apple.mpegurl";
+        req.contentInformationRequest.contentLength = data.length;
+        [req.dataRequest respondWithData:data];
+        [req finishLoading];
+        NSLog(@"[XVM] served custom master %@ (%lu bytes)", key, (unsigned long)data.length);
+        return YES;
+    } @catch (NSException *e) {
+        NSLog(@"[XVM] resolver exception %@", e);
+        return NO;
     }
-    NSString *key = url.absoluteString;
+}
+@end
 
-    [XVM_Lock lock];
-    id cached = XVM_Cache[key];
-    [XVM_Lock unlock];
-    if (cached) return [cached isEqual:@"-"] ? nil : cached;
-
-    NSString *result = nil;
+// Fetch + rewrite, then hand back a custom-scheme URL. nil when not applicable.
+static NSString *XVM_Intercept(NSURL *url, NSString **outKey) {
     NSData *data = XVM_Fetch(url);
-    if (data) {
-        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        NSString *rewritten = text ? XVM_Rewrite(text, url) : nil;
-        if (rewritten) {
-            NSString *name = [NSString stringWithFormat:@"xvm-%08lx.m3u8", (unsigned long)([key hash] & 0xffffffffUL)];
-            NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
-            if ([rewritten writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]) {
-                result = path;
-                NSLog(@"[XVM] top variant served: %@ -> %@", key, path);
-            }
-        }
-    }
+    if (!data) return nil;
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    NSString *rewritten = text ? XVM_Rewrite(text, url) : nil;
+    if (!rewritten.length) return nil;
 
-    [XVM_Lock lock];
-    XVM_Cache[key] = result ?: @"-";
-    [XVM_Lock unlock];
-    return result;
+    NSString *key = [[NSUUID UUID].UUIDString.lowercaseString stringByAppendingString:@".m3u8"];
+    NSData *payload = [rewritten dataUsingEncoding:NSUTF8StringEncoding];
+    @synchronized (XVM_Payload) { XVM_Payload[key] = @{@"data": payload ?: [NSData data]}; }
+    if (outKey) *outKey = key;
+    return [NSString stringWithFormat:@"xvmhls://xvm/%@", key];
 }
 
 @interface AVURLAsset (XVM)
@@ -178,17 +197,29 @@ static NSString *XVM_Serve(NSURL *url) {
 @implementation AVURLAsset (XVM)
 - (instancetype)xvm_initWithURL:(NSURL *)URL options:(NSDictionary *)options {
     @try {
+        XVM_InitState();
         NSString *scheme = URL.scheme.lowercaseString;
         NSString *host = URL.host.lowercaseString;
         if ([scheme isEqualToString:@"https"] &&
             ([host hasSuffix:@".twimg.com"] || [host hasSuffix:@".x.com"] || [host isEqualToString:@"x.com"]) &&
             [URL.path containsString:@".m3u8"]) {
-            NSString *path = XVM_Serve(URL);
-            if (path) {
-                NSLog(@"[XVM] asset replaced with local master: %@", URL.lastPathComponent);
-                return [self xvm_initWithURL:[NSURL fileURLWithPath:path] options:options];
+            NSString *key = nil;
+            NSString *custom = XVM_Intercept(URL, &key);
+            if (custom) {
+                AVURLAsset *asset = [self xvm_initWithURL:[NSURL URLWithString:custom] options:options];
+                if (asset) {
+                    XVMResolver *resolver = [XVMResolver new];
+                    resolver.key = key;
+                    asset.resourceLoader.delegate = resolver;
+                    @synchronized (XVM_Resolvers) {
+                        [XVM_Resolvers addObject:resolver];
+                        if (XVM_Resolvers.count > 64) [XVM_Resolvers removeObjectAtIndex:0];
+                    }
+                    NSLog(@"[XVM] replaced asset %@ -> %@", URL.lastPathComponent, key);
+                    return asset;
+                }
             }
-            NSLog(@"[XVM] master rewrite failed, fallback: %@", URL.lastPathComponent);
+            NSLog(@"[XVM] no rewrite for %@, using original", URL.lastPathComponent);
         }
     } @catch (NSException *e) {
         NSLog(@"[XVM] exception: %@", e);
@@ -199,6 +230,7 @@ static NSString *XVM_Serve(NSURL *url) {
 
 __attribute__((constructor)) static void XVM_Init(void) {
     @autoreleasepool {
+        XVM_InitState();
         Method orig = class_getInstanceMethod([AVURLAsset class], @selector(initWithURL:options:));
         Method repl = class_getInstanceMethod([AVURLAsset class], @selector(xvm_initWithURL:options:));
         if (orig && repl) {
