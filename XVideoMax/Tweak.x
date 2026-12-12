@@ -19,6 +19,42 @@ static dispatch_once_t gOnce;
 #define XVM_TTL 3600.0
 #define XVM_FAIL_TTL 60.0
 
+static NSString *XVM_Key(NSString *s) {
+    uint64_t h = 1469598103934665603ULL;
+    const char *p = s.UTF8String;
+    while (p && *p) { h ^= (unsigned char)(*p++); h *= 1099511628211ULL; }
+    return [NSString stringWithFormat:@"%016llx", (unsigned long long)h];
+}
+
+static NSString *XVM_DiskCacheDir(void) {
+    NSString *base = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
+    if (base.length == 0) return nil;
+    NSString *dir = [base stringByAppendingPathComponent:@"XVideoMax"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+    return dir;
+}
+
+static NSString *XVM_DiskRead(NSString *masterURL, NSTimeInterval ttl) {
+    NSString *dir = XVM_DiskCacheDir();
+    if (!dir) return nil;
+    NSString *path = [dir stringByAppendingPathComponent:[XVM_Key(masterURL) stringByAppendingString:@".m3u8"]];
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:NULL];
+    if (!attrs) return nil;
+    NSDate *mtime = attrs[NSFileModificationDate];
+    if (!mtime || [[NSDate date] timeIntervalSinceDate:mtime] > ttl) return nil;
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    if (![text containsString:@"#EXTM3U"]) return nil;
+    return text;
+}
+
+static void XVM_DiskWrite(NSString *masterURL, NSString *text) {
+    if (text.length == 0) return;
+    NSString *dir = XVM_DiskCacheDir();
+    if (!dir) return;
+    NSString *path = [dir stringByAppendingPathComponent:[XVM_Key(masterURL) stringByAppendingString:@".m3u8"]];
+    [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+}
+
 @interface XVMPlaylistLoader : NSObject <AVAssetResourceLoaderDelegate>
 + (instancetype)shared;
 @end
@@ -105,17 +141,27 @@ static NSString *XVM_MasterText(NSString *masterURLString) {
     [gLock unlock];
     if (hit && now < [hit[@"e"] doubleValue]) return hit[@"text"];
 
+    // 磁盘缓存：命中则零网络等待
+    NSString *disk = XVM_DiskRead(masterURLString, XVM_TTL);
+    if (disk) {
+        [gLock lock];
+        gMasterCache[masterURLString] = @{ @"text": disk, @"e": @(now + XVM_TTL) };
+        [gLock unlock];
+        return disk;
+    }
+
     NSURL *master = [NSURL URLWithString:masterURLString];
     NSString *text = nil;
     if (master) {
         BOOL mainThread = [NSThread isMainThread];
         int attempts = mainThread ? 2 : 3;
-        NSTimeInterval per = mainThread ? 0.6 : 2.5;
+        NSTimeInterval per = mainThread ? 0.35 : 2.5;
         for (int i = 0; i < attempts; i++) {
             text = XVM_Fetch(master, per);
             if (text) break;
         }
     }
+    if (text) XVM_DiskWrite(masterURLString, text);
     [gLock lock];
     gMasterCache[masterURLString] = @{ @"text": text ?: (id)[NSNull null],
                                        @"e": @(now + (text ? XVM_TTL : XVM_FAIL_TTL)) };
@@ -277,6 +323,10 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
 
 - (void)setPreferredPeakBitRate:(double)bitrate {
     %orig(0.0);
+}
+
+- (void)setAutomaticallyWaitsToMinimizeStalling:(BOOL)waits {
+    %orig(NO); // 不为“防卡顿”延迟起播，首帧更早
 }
 
 %end
