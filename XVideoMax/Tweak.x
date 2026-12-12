@@ -1,27 +1,69 @@
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 
-// XVideoMax v2
+// XVideoMax v3
 // 1) T1VideoQualitySettings.currentValue == 2（最高档）
 // 2) AVPlayerItem preferredPeakBitRate == 0（不限码率）
-// 3) m3u8 主播放列表 -> 改写成 BANDWIDTH 最大的变体（起播即最高，不再先糊后清）
-//    - 抓取带 Referer/Cookie（覆盖需要登录态的受保护视频）
-//    - 失败重试：主线程 2 次(0.6s/次)，后台 3 次(2.5s/次)
-//    - 成功缓存 1 小时，失败缓存 60 秒（不再一次失败锁死整个会话）
+// 3) m3u8 主播放列表处理：
+//    - 无独立音轨（变体自带音频）：直接把 URL 换成 BANDWIDTH 最大的变体（v1 老方案，已验证）
+//    - 有独立音轨（#EXT-X-MEDIA:TYPE=AUDIO，X 新视频都是这样）：直接用变体会静音，
+//      改为用自定义 scheme 通过 AVAssetResourceLoader 交付“语法等价但只留最高变体”的 master，
+//      保留音频 rendition 引用 -> 既最高画质又有声音
+//    - 抓取带 Referer/Cookie；主线程 2 次×0.6s、后台 3 次×2.5s；成功缓存 1 小时、失败缓存 60 秒
 
-static NSMutableDictionary *gHLSCache;
-static NSLock *gHLSLock;
-static dispatch_once_t gHLSOnce;
+static NSMutableDictionary *gMasterCache; // masterURL -> {text,e}
+static NSMutableDictionary *gSynth;       // uuid -> {text,e}
+static NSLock *gLock;
+static dispatch_once_t gOnce;
 
-#define XVM_SUCCESS_TTL 3600.0
-#define XVM_FAILURE_TTL 60.0
+#define XVM_TTL 3600.0
+#define XVM_FAIL_TTL 60.0
+
+@interface XVMPlaylistLoader : NSObject <AVAssetResourceLoaderDelegate>
++ (instancetype)shared;
+@end
+
+@implementation XVMPlaylistLoader
++ (instancetype)shared {
+    static id s;
+    static dispatch_once_t t;
+    dispatch_once(&t, ^{ s = [self new]; });
+    return s;
+}
+
+- (BOOL)resourceLoader:(AVAssetResourceLoader *)loader
+    shouldWaitForLoadingOfRequestedResource:(AVAssetResourceLoadingRequest *)request {
+    NSURL *u = request.request.URL;
+    if (![u.scheme isEqualToString:@"xvmhls"]) return NO;
+
+    NSString *key = u.path.lastPathComponent;
+    [gLock lock];
+    NSDictionary *hit = gSynth[key];
+    [gLock unlock];
+    if (!hit) return NO;
+
+    NSData *data = [hit[@"text"] dataUsingEncoding:NSUTF8StringEncoding];
+    AVAssetResourceLoadingContentInformationRequest *ci = request.contentInformationRequest;
+    if (ci) {
+        ci.contentType = @"application/vnd.apple.mpegurl";
+        ci.contentLength = (long long)data.length;
+        ci.byteRangeAccessSupported = NO;
+    }
+    if (request.dataRequest) [request.dataRequest respondWithData:data];
+    [request finishLoading];
+    return YES;
+}
+
+- (void)resourceLoader:(AVAssetResourceLoader *)loader
+    didCancelLoadingRequest:(AVAssetResourceLoadingRequest *)request {
+}
+@end
 
 static BOOL XVM_IsTwitterVideoHost(NSString *s) {
     return [s containsString:@"video.twimg.com"] || [s containsString:@"video.x.com"] ||
            [s containsString:@"video-upload.x.com"];
 }
 
-// 单次抓取，失败返回 nil
 static NSString *XVM_Fetch(NSURL *url, NSTimeInterval timeout) {
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.timeoutInterval = timeout + 0.5;
@@ -50,20 +92,18 @@ static NSString *XVM_Fetch(NSURL *url, NSTimeInterval timeout) {
     return text;
 }
 
-static NSString *XVM_HighestVariant(NSString *masterURLString) {
-    dispatch_once(&gHLSOnce, ^{
-        gHLSCache = [NSMutableDictionary new];
-        gHLSLock = [NSLock new];
+static NSString *XVM_MasterText(NSString *masterURLString) {
+    dispatch_once(&gOnce, ^{
+        gMasterCache = [NSMutableDictionary new];
+        gSynth = [NSMutableDictionary new];
+        gLock = [NSLock new];
     });
 
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
-    [gHLSLock lock];
-    NSDictionary *hit = gHLSCache[masterURLString];
-    [gHLSLock unlock];
-    if (hit && now < [hit[@"e"] doubleValue]) {
-        id v = hit[@"v"];
-        return (v == [NSNull null]) ? nil : v;
-    }
+    [gLock lock];
+    NSDictionary *hit = gMasterCache[masterURLString];
+    [gLock unlock];
+    if (hit && now < [hit[@"e"] doubleValue]) return hit[@"text"];
 
     NSURL *master = [NSURL URLWithString:masterURLString];
     NSString *text = nil;
@@ -76,39 +116,86 @@ static NSString *XVM_HighestVariant(NSString *masterURLString) {
             if (text) break;
         }
     }
+    [gLock lock];
+    gMasterCache[masterURLString] = @{ @"text": text ?: (id)[NSNull null],
+                                       @"e": @(now + (text ? XVM_TTL : XVM_FAIL_TTL)) };
+    [gLock unlock];
+    return text;
+}
 
-    NSString *result = nil;
-    if (text.length > 0) {
-        NSArray *lines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-        long long best = -1;
-        for (NSUInteger i = 0; i < lines.count; i++) {
-            NSString *line = [lines[i] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if (![line hasPrefix:@"#EXT-X-STREAM-INF"]) continue;
+static NSString *XVM_Resolve(NSString *rel, NSURL *base) {
+    if (rel.length == 0) return nil;
+    NSURL *u = [NSURL URLWithString:rel relativeToURL:base];
+    return u.absoluteString;
+}
 
-            NSRange br = [line rangeOfString:@"BANDWIDTH="];
-            if (br.location == NSNotFound) continue;
-            long long bw = [[line substringFromIndex:NSMaxRange(br)] longLongValue];
-
-            for (NSUInteger j = i + 1; j < lines.count && j <= i + 6; j++) {
-                NSString *nx = [lines[j] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                if (nx.length == 0) continue;
-                if ([nx hasPrefix:@"#EXT-X-STREAM-INF"]) break;
-                if ([nx hasPrefix:@"#"]) continue;
-                if (bw > best) {
-                    best = bw;
-                    NSURL *varURL = [NSURL URLWithString:nx relativeToURL:master];
-                    result = varURL.absoluteString;
-                }
-                break;
+// 取 master 里 BANDWIDTH 最大的 STREAM-INF 行及其 URL
+static BOOL XVM_BestVariant(NSString *text, NSURL *base, NSString **outLine, NSString **outURL) {
+    NSArray *lines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    long long best = -1;
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        NSString *line = [lines[i] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (![line hasPrefix:@"#EXT-X-STREAM-INF"]) continue;
+        NSRange br = [line rangeOfString:@"BANDWIDTH="];
+        if (br.location == NSNotFound) continue;
+        long long bw = [[line substringFromIndex:NSMaxRange(br)] longLongValue];
+        for (NSUInteger j = i + 1; j < lines.count && j <= i + 6; j++) {
+            NSString *nx = [lines[j] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (nx.length == 0) continue;
+            if ([nx hasPrefix:@"#EXT-X-STREAM-INF"]) break;
+            if ([nx hasPrefix:@"#"]) continue;
+            if (bw > best) {
+                best = bw;
+                if (outLine) *outLine = line;
+                if (outURL) *outURL = XVM_Resolve(nx, base);
             }
+            break;
         }
     }
+    return best >= 0;
+}
 
-    NSTimeInterval exp = now + (result ? XVM_SUCCESS_TTL : XVM_FAILURE_TTL);
-    [gHLSLock lock];
-    gHLSCache[masterURLString] = @{ @"v": result ?: (id)[NSNull null], @"e": @(exp) };
-    [gHLSLock unlock];
-    return result;
+static BOOL XVM_HasAudioRendition(NSString *text) {
+    return [text containsString:@"#EXT-X-MEDIA"] && [text containsString:@"TYPE=AUDIO"];
+}
+
+// 生成“只留最高视频变体、保留音频 rendition”的 master
+static NSString *XVM_SynthMaster(NSString *text, NSURL *base) {
+    NSString *bestLine = nil, *bestURL = nil;
+    if (!XVM_BestVariant(text, base, &bestLine, &bestURL)) return nil;
+
+    NSArray *lines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    NSMutableArray<NSString *> *media = [NSMutableArray array];
+    NSString *version = nil;
+    for (NSString *raw in lines) {
+        NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([line hasPrefix:@"#EXT-X-VERSION"] && !version) version = line;
+        if (![line hasPrefix:@"#EXT-X-MEDIA"]) continue;
+
+        // 把 URI="..." 里的相对地址换成绝对地址
+        NSString *fixed = line;
+        NSRange r = [line rangeOfString:@"URI=\""];
+        if (r.location != NSNotFound) {
+            NSUInteger start = NSMaxRange(r);
+            NSRange rest = [line rangeOfString:@"\"" options:0 range:NSMakeRange(start, line.length - start)];
+            if (rest.location != NSNotFound) {
+                NSString *rel = [line substringWithRange:NSMakeRange(start, rest.location - start)];
+                NSString *abs = XVM_Resolve(rel, base);
+                if (abs) {
+                    fixed = [line stringByReplacingCharactersInRange:NSMakeRange(start, rest.location - start)
+                                                          withString:abs];
+                }
+            }
+        }
+        [media addObject:fixed];
+    }
+
+    NSMutableString *out = [NSMutableString stringWithString:@"#EXTM3U\n"];
+    if (version) [out appendFormat:@"%@\n", version];
+    for (NSString *m in media) [out appendFormat:@"%@\n", m];
+    [out appendFormat:@"%@\n", bestLine];
+    [out appendFormat:@"%@\n", bestURL];
+    return out;
 }
 
 static NSURL *XVM_MaybeRewrite(NSURL *url) {
@@ -116,10 +203,36 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
     if (s.length == 0) return url;
     if ([s rangeOfString:@".m3u8"].location == NSNotFound) return url;
     if (!XVM_IsTwitterVideoHost(s)) return url;
-    NSString *highest = XVM_HighestVariant(s);
-    if (highest.length == 0) return url;
-    NSURL *u = [NSURL URLWithString:highest];
-    return u ?: url;
+
+    NSString *text = XVM_MasterText(s);
+    if (!text) return url;
+
+    // 变体播放列表本身没有 STREAM-INF，不是 master，不处理
+    if ([text rangeOfString:@"#EXT-X-STREAM-INF"].location == NSNotFound) return url;
+
+    if (!XVM_HasAudioRendition(text)) {
+        // 老式：变体自带音频，直接换 URL（原方案，已验证不会静音）
+        NSString *best = nil;
+        if (XVM_BestVariant(text, url, NULL, &best) && best.length > 0) {
+            NSURL *u = [NSURL URLWithString:best];
+            return u ?: url;
+        }
+        return url;
+    }
+
+    // 新式：音视频分离，用自定义 scheme 交付改写后的 master（保留音频组）
+    NSString *synth = XVM_SynthMaster(text, url);
+    if (!synth) return url;
+    NSString *uuid = [[[NSUUID UUID].UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""] lowercaseString];
+    dispatch_once(&gOnce, ^{
+        gMasterCache = [NSMutableDictionary new];
+        gSynth = [NSMutableDictionary new];
+        gLock = [NSLock new];
+    });
+    [gLock lock];
+    gSynth[uuid] = @{ @"text": synth, @"e": @([[NSDate date] timeIntervalSince1970] + XVM_TTL) };
+    [gLock unlock];
+    return [NSURL URLWithString:[NSString stringWithFormat:@"xvmhls://master/%@.m3u8", uuid]];
 }
 
 // ---------------- 1) 画质设置：始终最高档 ----------------
@@ -135,15 +248,26 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
 
 %end
 
-// ---------------- 2) HLS 变体改写 ----------------
+// ---------------- 2) HLS 主列表改写 ----------------
 %hook AVURLAsset
 
 - (instancetype)initWithURL:(NSURL *)URL options:(NSDictionary *)options {
-    return %orig(XVM_MaybeRewrite(URL), options);
+    NSURL *u = XVM_MaybeRewrite(URL);
+    id asset = %orig(u, options);
+    if ([u.scheme isEqualToString:@"xvmhls"] && [asset isKindOfClass:[AVURLAsset class]]) {
+        [[(AVURLAsset *)asset resourceLoader] setDelegate:[XVMPlaylistLoader shared]
+                                                    queue:dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)];
+    }
+    return asset;
 }
 
 + (instancetype)URLAssetWithURL:(NSURL *)URL options:(NSDictionary *)options {
-    return %orig(XVM_MaybeRewrite(URL), options);
+    AVURLAsset *asset = %orig(XVM_MaybeRewrite(URL), options);
+    if ([asset isKindOfClass:[AVURLAsset class]] && [asset.URL.scheme isEqualToString:@"xvmhls"]) {
+        [asset.resourceLoader setDelegate:[XVMPlaylistLoader shared]
+                                    queue:dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)];
+    }
+    return asset;
 }
 
 %end
