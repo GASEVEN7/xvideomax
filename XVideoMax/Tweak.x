@@ -210,7 +210,12 @@ static NSString *XVM_Intercept(NSURL *url, NSString **outKey) {
                 if (asset) {
                     XVMResolver *resolver = [XVMResolver new];
                     resolver.key = key;
-                    asset.resourceLoader.delegate = resolver;
+                    id loader = (id)asset.resourceLoader;
+                    if ([loader respondsToSelector:@selector(setDelegate:)]) {
+                        [loader performSelector:@selector(setDelegate:) withObject:resolver];
+                    } else {
+                        @try { [loader setValue:resolver forKey:@"delegate"]; } @catch (NSException *e) {}
+                    }
                     @synchronized (XVM_Resolvers) {
                         [XVM_Resolvers addObject:resolver];
                         if (XVM_Resolvers.count > 64) [XVM_Resolvers removeObjectAtIndex:0];
