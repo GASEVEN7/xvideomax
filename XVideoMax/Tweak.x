@@ -155,13 +155,6 @@ static NSString *XVM_CachedMasterText(NSString *masterURLString) {
     return XVM_DiskRead(masterURLString, XVM_TTL);
 }
 
-// 后台预取：主线程不等待网络，先返回原地址，缓存热了下次就命中
-static void XVM_PrefetchMaster(NSString *masterURLString) {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        XVM_MasterText(masterURLString);
-    });
-}
-
 // ---------------- 本机 HTTP 服务：交付改写后的 master ----------------
 // v4：自定义 scheme 在真机上被 AVFoundation 判为「内容不可用」，改用 127.0.0.1 + 真 http，
 //     播放器按普通网络地址加载，子播放列表/分片仍是 video.twimg.com 的 https 绝对地址。
@@ -333,10 +326,7 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
     if ([NSThread isMainThread]) {
         // 主线程绝不联网：X 启动时会预加载时间线视频，同步抓 m3u8 会拖死主线程导致被系统杀掉
         text = XVM_CachedMasterText(s);
-        if (!text) {
-            XVM_PrefetchMaster(s);
-            return url;
-        }
+        if (!text) return url; // v5: 不再后台预取，避免刷新时几十个视频同时抢网络导致时间线刷不出来
     } else {
         text = XVM_MasterText(s);
     }
