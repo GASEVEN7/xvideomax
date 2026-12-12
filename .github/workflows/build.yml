@@ -14,16 +14,15 @@ jobs:
       - name: Build plain dylib (no substrate, no logos)
         run: |
           set -e
-          CLANG=$(find "$THEOS/toolchain" -name clang -type f | head -1)
+          CLANG=$(find "$THEOS/toolchain" -name clang | head -1)
           echo "clang: $CLANG"
-          SDK=$(find "$THEOS/sdks" -maxdepth 1 -name "*.sdk" | sort | head -1)
+          SDK=$(find "$THEOS/sdks" -maxdepth 1 -name "iPhoneOS*.sdk" | sort | tail -1)
           echo "sdk: $SDK"
           "$CLANG" -target arm64-apple-ios15.0 -isysroot "$SDK" -dynamiclib -fobjc-arc \
             -framework Foundation -framework AVFoundation \
             -install_name @executable_path/Frameworks/XVideoMax.dylib \
             -o XVideoMax.dylib XVideoMax/Tweak.x
           file XVideoMax.dylib || true
-          otool -L XVideoMax.dylib 2>/dev/null || llvm-objdump --macho --dylibs-used XVideoMax.dylib 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         with:
           name: XVideoMax-dylib
