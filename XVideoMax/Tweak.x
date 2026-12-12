@@ -1,15 +1,22 @@
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <errno.h>
 
-// XVideoMax v3
+// XVideoMax v4
 // 1) T1VideoQualitySettings.currentValue == 2（最高档）
 // 2) AVPlayerItem preferredPeakBitRate == 0（不限码率）
 // 3) m3u8 主播放列表处理：
-//    - 无独立音轨（变体自带音频）：直接把 URL 换成 BANDWIDTH 最大的变体（v1 老方案，已验证）
-//    - 有独立音轨（#EXT-X-MEDIA:TYPE=AUDIO，X 新视频都是这样）：直接用变体会静音，
-//      改为用自定义 scheme 通过 AVAssetResourceLoader 交付“语法等价但只留最高变体”的 master，
-//      保留音频 rendition 引用 -> 既最高画质又有声音
-//    - 抓取带 Referer/Cookie；主线程 2 次×0.6s、后台 3 次×2.5s；成功缓存 1 小时、失败缓存 60 秒
+//    - 无独立音轨（变体自带音频）：直接把 URL 换成 BANDWIDTH 最大的变体（已验证可播）
+//    - 有独立音轨（#EXT-X-MEDIA:TYPE=AUDIO）：用本机 HTTP 服务（127.0.0.1）交付
+//      “只留最高变体 + 原音频组”的 master。v2/v3 用自定义 scheme 失败（真机「内容不可用」），
+//      改用真 http 协议后 AVFoundation 走正常加载路径，兼容性最好。
+//    - 抓取带 Referer/Cookie；主线程只读缓存、绝不联网；后台 3 次×2.5s；成功缓存 1 小时、失败 60 秒
 
 static NSMutableDictionary *gMasterCache; // masterURL -> {text,e}
 static NSMutableDictionary *gSynth;       // uuid -> {text,e}
@@ -54,52 +61,6 @@ static void XVM_DiskWrite(NSString *masterURL, NSString *text) {
     NSString *path = [dir stringByAppendingPathComponent:[XVM_Key(masterURL) stringByAppendingString:@".m3u8"]];
     [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 }
-
-@interface XVMPlaylistLoader : NSObject <AVAssetResourceLoaderDelegate>
-+ (instancetype)shared;
-@end
-
-@implementation XVMPlaylistLoader
-+ (instancetype)shared {
-    static id s;
-    static dispatch_once_t t;
-    dispatch_once(&t, ^{ s = [self new]; });
-    return s;
-}
-
-- (BOOL)resourceLoader:(AVAssetResourceLoader *)loader
-    shouldWaitForLoadingOfRequestedResource:(AVAssetResourceLoadingRequest *)request {
-    NSURL *u = request.request.URL;
-    if (![u.scheme isEqualToString:@"xvmhls"]) return NO;
-
-    NSString *key = u.path.lastPathComponent;
-    [gLock lock];
-    NSDictionary *hit = gSynth[key];
-    [gLock unlock];
-    if (!hit) {
-        // 查不到就别让请求一直挂着，否则播放器会卡在“加载中”
-        [request finishLoadingWithError:[NSError errorWithDomain:@"XVideoMax"
-                                                            code:1
-                                                        userInfo:@{NSLocalizedDescriptionKey: @"synth master missing"}]];
-        return YES;
-    }
-
-    NSData *data = [hit[@"text"] dataUsingEncoding:NSUTF8StringEncoding];
-    AVAssetResourceLoadingContentInformationRequest *ci = request.contentInformationRequest;
-    if (ci) {
-        ci.contentType = @"application/vnd.apple.mpegurl";
-        ci.contentLength = (long long)data.length;
-        ci.byteRangeAccessSupported = NO;
-    }
-    if (request.dataRequest) [request.dataRequest respondWithData:data];
-    [request finishLoading];
-    return YES;
-}
-
-- (void)resourceLoader:(AVAssetResourceLoader *)loader
-    didCancelLoadingRequest:(AVAssetResourceLoadingRequest *)request {
-}
-@end
 
 static BOOL XVM_IsTwitterVideoHost(NSString *s) {
     return [s containsString:@"video.twimg.com"] || [s containsString:@"video.x.com"] ||
@@ -199,6 +160,91 @@ static void XVM_PrefetchMaster(NSString *masterURLString) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         XVM_MasterText(masterURLString);
     });
+}
+
+// ---------------- 本机 HTTP 服务：交付改写后的 master ----------------
+// v4：自定义 scheme 在真机上被 AVFoundation 判为「内容不可用」，改用 127.0.0.1 + 真 http，
+//     播放器按普通网络地址加载，子播放列表/分片仍是 video.twimg.com 的 https 绝对地址。
+static int gSrvFD = -1;
+static int gSrvPort = 0;
+static pthread_t gSrvThread;
+
+static NSString *XVM_SynthForKey(NSString *key) {
+    dispatch_once(&gOnce, ^{
+        gMasterCache = [NSMutableDictionary new];
+        gSynth = [NSMutableDictionary new];
+        gLock = [NSLock new];
+    });
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    [gLock lock];
+    NSDictionary *hit = gSynth[key];
+    [gLock unlock];
+    if (!hit || now >= [hit[@"e"] doubleValue]) return nil;
+    return hit[@"text"];
+}
+
+static void *XVM_SrvLoop(void *arg) {
+    for (;;) {
+        int fd = accept(gSrvFD, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
+            continue;
+        }
+        char buf[2048];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        if (n <= 0) { close(fd); continue; }
+        buf[n] = 0;
+        char method[8] = {0}, path[1024] = {0};
+        if (sscanf(buf, "%7s %1023s", method, path) != 2) { close(fd); continue; }
+        @autoreleasepool {
+            NSString *p = [NSString stringWithUTF8String:path];
+            NSString *key = [p lastPathComponent];
+            if ([key rangeOfString:@"?"].location != NSNotFound)
+                key = [key componentsSeparatedByString:@"?"].firstObject;
+            NSString *text = XVM_SynthForKey(key);
+            NSData *body = [(text ?: @"#EXTM3U\n") dataUsingEncoding:NSUTF8StringEncoding];
+            NSString *head = [NSString stringWithFormat:
+                @"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n"
+                 "Content-Length: %lu\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                (unsigned long)body.length];
+            NSMutableData *resp = [[head dataUsingEncoding:NSASCIIStringEncoding] mutableCopy];
+            [resp appendData:body];
+            ssize_t off = 0;
+            while (off < (ssize_t)resp.length) {
+                ssize_t w = write(fd, (const uint8_t *)resp.bytes + off, resp.length - off);
+                if (w <= 0) break;
+                off += w;
+            }
+        }
+        close(fd);
+    }
+    return NULL;
+}
+
+static int XVM_EnsureServer(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return;
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = 0;
+        if (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(fd, 16) != 0) {
+            close(fd);
+            return;
+        }
+        socklen_t len = sizeof(a);
+        getsockname(fd, (struct sockaddr *)&a, &len);
+        gSrvFD = fd;
+        gSrvPort = ntohs(a.sin_port);
+        pthread_create(&gSrvThread, NULL, XVM_SrvLoop, NULL);
+        pthread_detach(gSrvThread);
+    });
+    return gSrvPort;
 }
 
 static NSString *XVM_Resolve(NSString *rel, NSURL *base) {
@@ -319,10 +365,12 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
         gSynth = [NSMutableDictionary new];
         gLock = [NSLock new];
     });
+    int port = XVM_EnsureServer();
+    if (port <= 0) return url;
     [gLock lock];
     gSynth[keyName] = @{ @"text": synth, @"e": @([[NSDate date] timeIntervalSince1970] + XVM_TTL) };
     [gLock unlock];
-    return [NSURL URLWithString:[NSString stringWithFormat:@"xvmhls://master/%@", keyName]];
+    return [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/%@", port, keyName]];
   } @catch (NSException *e) {
     return url;
   }
@@ -354,10 +402,6 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
         NSURL *u = XVM_MaybeRewrite(URL);
         id asset = %orig(u, options);
         if (!asset && u != URL) asset = %orig(URL, options); // 改写失败就退回原地址
-        if ([u.scheme isEqualToString:@"xvmhls"] && [asset isKindOfClass:[AVURLAsset class]]) {
-            [[(AVURLAsset *)asset resourceLoader] setDelegate:[XVMPlaylistLoader shared]
-                                                        queue:dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)];
-        }
         return asset;
     } @catch (NSException *e) {
         return %orig(URL, options);
@@ -369,10 +413,6 @@ static NSURL *XVM_MaybeRewrite(NSURL *url) {
         NSURL *u = XVM_MaybeRewrite(URL);
         AVURLAsset *asset = %orig(u, options);
         if (!asset && u != URL) asset = %orig(URL, options); // 改写失败就退回原地址
-        if ([asset isKindOfClass:[AVURLAsset class]] && [asset.URL.scheme isEqualToString:@"xvmhls"]) {
-            [asset.resourceLoader setDelegate:[XVMPlaylistLoader shared]
-                                        queue:dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)];
-        }
         return asset;
     } @catch (NSException *e) {
         return %orig(URL, options);
