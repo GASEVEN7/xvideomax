@@ -14,9 +14,11 @@ jobs:
       - name: Build plain dylib (no substrate, no logos)
         run: |
           set -e
-          CLANG=$(find "$THEOS/toolchain" -name clang | head -1)
+          ls "$THEOS/sdks" | sort -V | tail -5
+          CLANG="$THEOS/toolchain/linux/iphone/bin/clang"
+          [ -x "$CLANG" ] || CLANG=$(find "$THEOS/toolchain" -path "*iphone*" -name clang | head -1)
           echo "clang: $CLANG"
-          SDK=$(find "$THEOS/sdks" -maxdepth 1 -name "iPhoneOS*.sdk" | sort | tail -1)
+          SDK=$(find "$THEOS/sdks" -maxdepth 1 -name "iPhoneOS*.sdk" | sort -V | tail -1)
           echo "sdk: $SDK"
           "$CLANG" -target arm64-apple-ios15.0 -isysroot "$SDK" -dynamiclib -fobjc-arc \
             -framework Foundation -framework AVFoundation \
