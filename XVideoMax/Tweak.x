@@ -1,38 +1,44 @@
 #import <Foundation/Foundation.h>
-#import <AVFoundation/AVFoundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
 
-// XVideoMax v6 —— 纯钩子版（不碰网络、不碰播放地址、不开线程、不替换播放列表）
-// 前几版（v2-v5）都试图在 AVURLAsset 层改写播放列表：真机上要么「内容不可用」、
-// 要么没声音，还会拖累刷新和登录。v6 把这些全部撤掉，只保留“参数层”的钩子：
-// 1) 画质档位固定最高
-// 2) 播放器码率上限取消
-// 3) MP4 变体选择码率提高到 20Mbps（X 用这个值给 MP4 变体挑清晰度）
-// 风险：只拦截方法返回值，不发起任何网络请求，不创建线程，异常也不外抛。
+static BOOL gInstalled = NO;
 
-%hook T1VideoQualitySettings
+static long long xvm_currentValue(id self, SEL _cmd) { return 2; }
+static BOOL xvm_highQuality(id self, SEL _cmd, long long q, BOOL wifi) { return YES; }
+static long long xvm_bitrate(id self, SEL _cmd, BOOL autoplaying) { return 20000000; }
+static long long xvm_peak(id self, SEL _cmd, BOOL autoplaying) { return 20000000; }
 
-- (long long)currentValue {
-    return 2; // 0=低 1=中 2=高
+static void XVM_Swizzle(const char *cls, const char *sel, IMP imp) {
+    Class c = objc_getClass(cls);
+    if (!c) return;
+    Method m = class_getInstanceMethod(c, sel_getUid(sel));
+    if (!m) return;
+    method_setImplementation(m, imp);
 }
 
-- (BOOL)isHighQualityEnabledForVideoQuality:(long long)quality wifiOn:(BOOL)wifiOn {
+static BOOL XVM_Install(void) {
+    if (gInstalled) return YES;
+    Class q = objc_getClass("T1VideoQualitySettings");
+    Class b = objc_getClass("T1VideoBitRateManager");
+    if (!q && !b) return NO;
+    if (q) {
+        XVM_Swizzle("T1VideoQualitySettings", "currentValue", (IMP)xvm_currentValue);
+        XVM_Swizzle("T1VideoQualitySettings", "isHighQualityEnabledForVideoQuality:wifiOn:", (IMP)xvm_highQuality);
+    }
+    if (b) {
+        XVM_Swizzle("T1VideoBitRateManager", "currentBitrateForMp4VariantSelectionWithAutoplaying:", (IMP)xvm_bitrate);
+        XVM_Swizzle("T1VideoBitRateManager", "currentPreferredPeakBitRateWithAutoplaying:", (IMP)xvm_peak);
+    }
+    gInstalled = YES;
     return YES;
 }
 
-%end
-
-%hook T1VideoBitRateManager
-
-- (long long)currentBitrateForMp4VariantSelectionWithAutoplaying:(BOOL)autoplaying {
-    return 20000000; // 20 Mbps，远高于任何实际变体，保证挑最高档
+__attribute__((constructor)) static void XVM_Init(void) {
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        for (int i = 0; i < 120; i++) {
+            if (XVM_Install()) return;
+            [NSThread sleepForTimeInterval:0.5];
+        }
+    });
 }
-
-%end
-
-%hook AVPlayerItem
-
-- (void)setPreferredPeakBitRate:(double)bitrate {
-    %orig(0.0);
-}
-
-%end
