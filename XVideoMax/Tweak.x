@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
+#import <UIKit/UIKit.h>
 
 // ============================================================
 // XVideoMax — force the TOP HLS variant from the first frame.
@@ -12,6 +13,61 @@
 // absolute), write it to a local file and hand AVPlayer that file URL.
 // Result: the player only ever sees the highest variant.
 // ============================================================
+
+
+// ---------------- diagnostics (v12) ----------------
+static UIViewController *XVM_TopVC(void) {
+    UIWindow *w = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+            if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+            if (sc.activationState != UISceneActivationStateForegroundActive) continue;
+            for (UIWindow *ww in ((UIWindowScene *)sc).windows) {
+                if (ww.isKeyWindow) { w = ww; break; }
+            }
+            if (w) break;
+        }
+    }
+    if (!w) w = [UIApplication sharedApplication].keyWindow;
+    UIViewController *vc = w.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+
+static void XVM_Alert(NSString *tag, NSString *text) {
+    static NSMutableSet *shown;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ shown = [NSMutableSet set]; });
+    @synchronized (shown) {
+        if ([shown containsObject:tag]) return;
+        [shown addObject:tag];
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *vc = XVM_TopVC();
+        if (!vc) return;
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"XVM"
+                                                                  message:text
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [vc presentViewController:a animated:YES completion:nil];
+    });
+}
+
+@interface XVMItemWatch : NSObject @end
+@implementation XVMItemWatch
+- (void)observeValueForKeyPath:(NSString *)kp ofObject:(id)obj change:(NSDictionary *)ch context:(void *)ctx {
+    @try {
+        AVPlayerItem *item = (AVPlayerItem *)obj;
+        if ([kp isEqualToString:@"status"] && item.status == AVPlayerItemStatusFailed) {
+            NSError *e = item.error;
+            NSString *msg = [NSString stringWithFormat:@"player fail %@ %ld %@",
+                             e.domain ?: @"?", (long)e.code, e.localizedDescription ?: @"?"];
+            XVM_Alert(@"pe", msg);
+        }
+    } @catch (NSException *e) {
+    }
+}
+@end
 
 static NSString *XVM_Attr(NSString *attrs, NSString *key) {
     NSMutableString *cur = [NSMutableString string];
@@ -178,10 +234,17 @@ static void XVM_InitState(void) {
 // Fetch + rewrite, then hand back a custom-scheme URL. nil when not applicable.
 static NSString *XVM_Intercept(NSURL *url, NSString **outKey) {
     NSData *data = XVM_Fetch(url);
-    if (!data) return nil;
+    if (!data) {
+        XVM_Alert(@"fetch", [NSString stringWithFormat:@"fetch failed: %@", url.lastPathComponent]);
+        return nil;
+    }
     NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     NSString *rewritten = text ? XVM_Rewrite(text, url) : nil;
-    if (!rewritten.length) return nil;
+    if (!rewritten.length) {
+        XVM_Alert(@"nostream", [NSString stringWithFormat:@"no STREAM-INF in %@", url.lastPathComponent]);
+        return nil;
+    }
+    XVM_Alert(@"ok", [NSString stringWithFormat:@"rewritten %@ (%lu chars)", url.lastPathComponent, (unsigned long)rewritten.length]);
 
     NSString *key = [[NSUUID UUID].UUIDString.lowercaseString stringByAppendingString:@".m3u8"];
     NSData *payload = [rewritten dataUsingEncoding:NSUTF8StringEncoding];
@@ -233,6 +296,27 @@ static NSString *XVM_Intercept(NSURL *url, NSString **outKey) {
 }
 @end
 
+
+@interface AVPlayerItem (XVM)
+- (instancetype)xvm_initWithAsset:(AVAsset *)asset;
+@end
+
+@implementation AVPlayerItem (XVM)
+- (instancetype)xvm_initWithAsset:(AVAsset *)asset {
+    AVPlayerItem *item = [self xvm_initWithAsset:asset];
+    @try {
+        if ([asset isKindOfClass:[AVURLAsset class]] &&
+            [[[(AVURLAsset *)asset URL] scheme].lowercaseString isEqualToString:@"xvmhls"]) {
+            XVMItemWatch *watch = [XVMItemWatch new];
+            [item addObserver:watch forKeyPath:@"status" options:NSKeyValueObservingOptionNew context:NULL];
+            @synchronized (XVM_Resolvers) { [XVM_Resolvers addObject:watch]; }
+        }
+    } @catch (NSException *e) {
+    }
+    return item;
+}
+@end
+
 __attribute__((constructor)) static void XVM_Init(void) {
     @autoreleasepool {
         XVM_InitState();
@@ -241,8 +325,9 @@ __attribute__((constructor)) static void XVM_Init(void) {
         if (orig && repl) {
             method_exchangeImplementations(orig, repl);
             NSLog(@"[XVM] hooked -[AVURLAsset initWithURL:options:]");
-        } else {
-            NSLog(@"[XVM] hook failed");
         }
+        Method oi = class_getInstanceMethod([AVPlayerItem class], @selector(initWithAsset:));
+        Method ri = class_getInstanceMethod([AVPlayerItem class], @selector(xvm_initWithAsset:));
+        if (oi && ri) method_exchangeImplementations(oi, ri);
     }
 }
